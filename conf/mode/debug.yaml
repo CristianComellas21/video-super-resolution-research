@@ -2,3 +2,4 @@ defaults:
   - /experiment: debug
 
 checkpoint: ???
+debug_validate_compile: true

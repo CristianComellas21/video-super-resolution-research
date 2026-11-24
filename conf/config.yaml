@@ -10,6 +10,7 @@ defaults:
   - scheduler: Identity
   - path: jlserver
   - litmodule: LitAdvanced
+  - runtime: default
 
 
 checkpoint: ???
