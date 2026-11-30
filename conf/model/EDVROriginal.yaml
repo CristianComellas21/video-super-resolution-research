@@ -1,0 +1,4 @@
+_target_: models.EDVROriginal.Model
+
+weights_root: ${path.checkpoint_dir}
+output_mode: center

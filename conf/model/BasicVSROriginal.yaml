@@ -1,0 +1,4 @@
+_target_: models.BasicVSROriginal.Model
+
+weights_root: ${path.checkpoint_dir}
+output_mode: center
