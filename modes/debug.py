@@ -14,6 +14,8 @@ from ptflops import get_model_complexity_info
 from torch import nn
 from torch.profiler import ProfilerActivity, profile, record_function
 
+from utils.runtime import compile_model
+
 log = logging.getLogger(__name__)
 
 MIB = 1024**2
@@ -125,7 +127,7 @@ def measure_complexity(
     input_shape: tuple[int, ...],
 ) -> dict:
     """
-    Estimate MACs using ptflops (aten backend).
+    Estimate MACs using ptflops (pytorch backend).
 
     FLOPs are approximated as 2 * MACs.
     Unsupported operations may not be counted.
@@ -428,6 +430,9 @@ def debug(cfg):
     run_profiler = bool(cfg.get("debug_profiler", False))
     run_complexity = bool(cfg.get("debug_complexity", True))
 
+    compile_cfg = cfg.runtime.compile
+    compile_enabled = bool(compile_cfg.enabled)
+
     matmul_precision = str(
         cfg.get("debug_matmul_precision", "medium")
     )
@@ -487,12 +492,124 @@ def debug(cfg):
         "Output shape: %s",
         output_info["Output shape"],
     )
+    
+    validate_compile = (
+        compile_enabled
+        and bool(cfg.get("debug_validate_compile", True))
+    )
+
+    reference_output = None
+
+    with torch.inference_mode():
+        output = model(x)
+        output_info = get_output_info(output)
+
+        if validate_compile:
+            reference_output = output.detach().cpu().clone()
+
+        del output
 
     # --------------------------------------------------------
     # MODEL INFORMATION
     # --------------------------------------------------------
     model_info = get_model_info(model)
 
+    # --------------------------------------------------------
+    # COMPUTATIONAL COMPLEXITY
+    # --------------------------------------------------------
+    if run_complexity:
+        complexity_metrics = measure_complexity(
+            model,
+            input_shape=tuple(x.shape[1:]),
+        )
+    else:
+        complexity_metrics = {}
+        
+        
+    gc.collect()
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        
+    # --------------------------------------------------------
+    # MODEL COMPILATION
+    # --------------------------------------------------------
+
+    compile_metrics = {
+        "Compile enabled": compile_enabled,
+        "Compile backend": None,
+        "Compile mode": None,
+        "Compile fullgraph": None,
+        "Compile dynamic": None,
+        "Compile first inference (s)": None,
+        "Compile max abs error": None,
+        "Compile mean abs error": None,
+        "Compile outputs close": None,
+    }
+
+    if compile_enabled:
+        model = compile_model(model, compile_cfg)
+
+        compile_metrics.update({
+            "Compile backend": compile_cfg.backend,
+            "Compile mode": compile_cfg.mode,
+            "Compile fullgraph": compile_cfg.fullgraph,
+            "Compile dynamic": compile_cfg.dynamic,
+        })
+
+        log.info("Running first compiled inference...")
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+        start_time = time.perf_counter()
+
+        with torch.inference_mode():
+            output = model(x)
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+
+        elapsed = time.perf_counter() - start_time
+
+        compile_metrics["Compile first inference (s)"] = elapsed
+
+        log.info(
+            "First compiled inference completed in %.3f s",
+            elapsed,
+        )
+
+        # Validate numerical equivalence
+        if reference_output is not None:
+            compiled_output = output.detach().cpu()
+
+            abs_error = (
+                reference_output.float()
+                - compiled_output.float()
+            ).abs()
+
+            compile_metrics.update({
+                "Compile max abs error": abs_error.max().item(),
+                "Compile mean abs error": abs_error.mean().item(),
+                "Compile outputs close": torch.allclose(
+                    reference_output,
+                    compiled_output,
+                    rtol=1e-3,
+                    atol=1e-4,
+                ),
+            })
+
+            log.info(
+                "Compilation validation: close=%s, "
+                "max_error=%.6e, mean_error=%.6e",
+                compile_metrics["Compile outputs close"],
+                compile_metrics["Compile max abs error"],
+                compile_metrics["Compile mean abs error"],
+            )
+
+            del reference_output, compiled_output, abs_error
+
+        del output
     # --------------------------------------------------------
     # INFERENCE BENCHMARK
     # --------------------------------------------------------
@@ -512,17 +629,6 @@ def debug(cfg):
         runtime_metrics["Throughput (samples/s)"]
         * output_frames
     )
-
-    # --------------------------------------------------------
-    # COMPUTATIONAL COMPLEXITY
-    # --------------------------------------------------------
-    if run_complexity:
-        complexity_metrics = measure_complexity(
-            model,
-            input_shape=tuple(x.shape[1:]),
-        )
-    else:
-        complexity_metrics = {}
 
     # --------------------------------------------------------
     # HARDWARE INFORMATION
@@ -555,6 +661,7 @@ def debug(cfg):
         "Benchmark iterations": iterations,
         **model_info,
         **complexity_metrics,
+        **compile_metrics,
         **runtime_metrics,
     }
 

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from models.FlexibleRAFTSmall import Model as FlexibleRAFTSmall
+from modules.blocks import OnDemandCorrBlock
 
 
 class Model(nn.Module):
@@ -14,8 +18,12 @@ class Model(nn.Module):
         custom_path: str | None = None,
         progress: bool = True,
         force_fp32: bool = True,
-        min_height: int = 64,
-        min_width: int = 128,
+        min_height: int | None = None,
+        min_width: int | None = None,
+        downsample_factor: Literal[2, 4, 8] = 8,
+        num_flow_updates: int = 12,
+        corr_backend: Literal["all_pairs", "on_demand"] = "all_pairs",
+        corr_chunk_size: int = 512,
     ):
         super().__init__()
 
@@ -33,32 +41,96 @@ class Model(nn.Module):
             ) from exc
 
         self.size = str(size).lower()
-        if self.size not in {"large", "small"}:
-            raise ValueError(f"size debe ser 'large' o 'small', recibido: {size}")
 
+        if self.size not in {"large", "small"}:
+            raise ValueError(f"Invalid RAFT size: {size}")
+
+        if downsample_factor not in (2, 4, 8):
+            raise ValueError(
+                f"Invalid downsample_factor: {downsample_factor}"
+            )
+
+        if self.size == "large" and downsample_factor != 8:
+            raise ValueError(
+                "RAFT Large only supports downsample_factor=8."
+            )
+
+        if num_flow_updates < 1:
+            raise ValueError("num_flow_updates must be >= 1.")
+
+        self.downsample_factor = downsample_factor
+        self.num_flow_updates = num_flow_updates
+        self.force_fp32 = bool(force_fp32)
+        
+        if corr_backend not in ("all_pairs", "on_demand"):
+            raise ValueError(f"Invalid corr_backend: {corr_backend}")
+
+        if corr_chunk_size < 1:
+            raise ValueError("corr_chunk_size must be >= 1.")
+
+        self.corr_backend = corr_backend
+        self.corr_chunk_size = corr_chunk_size
+
+        # Select pretrained weights and architecture.
         if self.size == "small":
             default_weights = Raft_Small_Weights.DEFAULT
-            model_builder = raft_small
+
+            if self.downsample_factor == 8:
+                self.model = raft_small(
+                    weights=default_weights if custom_path is None else None,
+                    progress=progress,
+                )
+            else:
+                self.model = FlexibleRAFTSmall(
+                    downsample_factor=self.downsample_factor,
+                    pretrained=custom_path is None,
+                    progress=progress,
+                )
         else:
             default_weights = Raft_Large_Weights.DEFAULT
-            model_builder = raft_large
 
-        # Si hay checkpoint custom, evitamos descargar pesos y luego cargamos el estado.
-        if custom_path is None:
-            self.model = model_builder(weights=default_weights, progress=progress)
-        else:
-            self.model = model_builder(weights=None, weights_backbone=None, progress=progress)
+            self.model = raft_large(
+                weights=default_weights if custom_path is None else None,
+                progress=progress,
+            )
+
+        # Load custom checkpoint if provided.
+        if custom_path is not None:
             self._load_custom_checkpoint(Path(custom_path))
+            
+        # Optionally replace the original correlation backend.
+        if self.corr_backend == "on_demand":
+            original_corr = self.model.corr_block
 
-        # Reutilizamos el preprocess oficial según tamaño.
+            self.model.corr_block = OnDemandCorrBlock(
+                num_levels=original_corr.num_levels,
+                radius=original_corr.radius,
+                chunk_size=self.corr_chunk_size,
+            )
+
+            if self.model.corr_block.out_channels != original_corr.out_channels:
+                raise RuntimeError("Correlation channel count changed.")
+
+        # Official preprocessing.
         self.preprocess = default_weights.transforms()
-        self.force_fp32 = bool(force_fp32)
-        self.min_height = int(min_height)
-        self.min_width = int(min_width)
-        if self.min_height < 0:
-            raise ValueError(f"min_height debe ser >= 0, recibido: {min_height}")
-        if self.min_width < 0:
-            raise ValueError(f"min_width debe ser >= 0, recibido: {min_width}")
+
+        # Compute minimum supported resolution.
+        num_levels = self.model.corr_block.num_levels
+        min_feature_size = 2 ** num_levels
+        min_input_size = self.downsample_factor * min_feature_size
+
+        self.min_height = (
+            min_input_size if min_height is None else int(min_height)
+        )
+        self.min_width = (
+            min_input_size if min_width is None else int(min_width)
+        )
+
+        if self.min_height < min_input_size:
+            raise ValueError(f"min_height must be >= {min_input_size}")
+
+        if self.min_width < min_input_size:
+            raise ValueError(f"min_width must be >= {min_input_size}")
 
     def _load_custom_checkpoint(self, ckpt_path: Path) -> None:
         if not ckpt_path.exists():
@@ -87,16 +159,26 @@ class Model(nn.Module):
                 f"Missing keys: {missing[:10]} | Unexpected keys: {unexpected[:10]}"
             )
 
-    @staticmethod
-    def _pad_to_multiple_of_8(a: torch.Tensor, b: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int, int]:
-        _, _, h, w = a.shape
-        pad_h = (8 - (h % 8)) % 8
-        pad_w = (8 - (w % 8)) % 8
+    def _pad_to_multiple(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+
+        h, w = a.shape[-2:]
+        factor = self.downsample_factor
+
+        pad_h = (-h) % factor
+        pad_w = (-w) % factor
+
         if pad_h == 0 and pad_w == 0:
             return a, b, 0, 0
 
-        a_pad = F.pad(a, (0, pad_w, 0, pad_h), mode="replicate")
-        b_pad = F.pad(b, (0, pad_w, 0, pad_h), mode="replicate")
+        padding = (0, pad_w, 0, pad_h)
+
+        a_pad = F.pad(a, padding, mode="replicate")
+        b_pad = F.pad(b, padding, mode="replicate")
+
         return a_pad, b_pad, pad_h, pad_w
 
     def forward(self, img1: torch.Tensor, img2: torch.Tensor) -> torch.Tensor:
@@ -105,8 +187,7 @@ class Model(nn.Module):
 
         orig_h, orig_w = img1.shape[-2:]
         work_h, work_w = orig_h, orig_w
-        # torchvision RAFT puede devolver NaN en resoluciones muy estrechas.
-        # En particular, con W < 128 se reproduce consistentemente en este entorno.
+        # Ensure minimum resolution required by the correlation pyramid.
         work_h = max(orig_h, self.min_height)
         work_w = max(orig_w, self.min_width)
 
@@ -135,10 +216,31 @@ class Model(nn.Module):
             raise RuntimeError("RAFT produjo NaN/Inf en el flujo. Revisa input range, precision y checkpoint.")
         return flow
 
-    def _forward_impl(self, img1: torch.Tensor, img2: torch.Tensor) -> torch.Tensor:
-        _, _, h, w = img1.shape
-        img1_pad, img2_pad, _, _ = self._pad_to_multiple_of_8(img1, img2)
-        img1_pp, img2_pp = self.preprocess(img1_pad, img2_pad)
-        flow_list = self.model(img1_pp, img2_pp)
-        flow = flow_list[-1]
-        return flow[:, :, :h, :w]
+    def _forward_impl(
+        self,
+        img1: torch.Tensor,
+        img2: torch.Tensor,
+    ) -> torch.Tensor:
+
+        h, w = img1.shape[-2:]
+
+        img1_pad, img2_pad, _, _ = self._pad_to_multiple(
+            img1, img2
+        )
+
+        img1_pp, img2_pp = self.preprocess(
+            img1_pad, img2_pad
+        )
+
+        try:
+            flow_list = self.model(
+                img1_pp,
+                img2_pp,
+                num_flow_updates=self.num_flow_updates,
+            )
+
+            return flow_list[-1][:, :, :h, :w]
+
+        finally:
+            if self.corr_backend == "on_demand":
+                self.model.corr_block.clear()

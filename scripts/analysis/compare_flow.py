@@ -28,6 +28,8 @@ BUILTINS = (
     "spynet", "raft_large", "raft_small",
     "flexible_8", "flexible_4", "flexible_2",
     "sea_raft_s", "sea_raft_m", "sea_raft_l",
+    "flexible_4_ondemand",
+    "flexible_2_ondemand",
 )
 
 
@@ -120,13 +122,20 @@ def load_model(name, args, custom):
         from models.RAFT import Model as RAFT
 
         size = "large" if name == "raft_large" else "small"
-        factor = int(name.split("_")[-1]) if name.startswith("flexible_") else 8
+        on_demand = name.endswith("_ondemand")
+        factor = (
+            int(name.split("_")[1])
+            if name.startswith("flexible_")
+            else 8
+        )
         model = RAFT(
             size=size,
             downsample_factor=factor,
             num_flow_updates=args.raft_updates,
             custom_path=None,
             force_fp32=True,
+            corr_backend="on_demand" if on_demand else "all_pairs",
+            corr_chunk_size=args.corr_chunk_size,
         )
         # The project wrapper owns all preprocessing, padding, resize,
         # flow-unit correction and the choice of internal architecture.
@@ -144,6 +153,8 @@ def load_model(name, args, custom):
                 "torchvision RAFT" if factor == 8
                 else "models.FlexibleRAFTSmall:Model"
             ),
+            "corr_backend": "on_demand" if on_demand else "all_pairs",
+            "corr_chunk_size": args.corr_chunk_size if on_demand else None,
         }
     elif name.startswith("sea_raft_"):
         model = SEARAFTAdapter(name, args)
@@ -254,6 +265,45 @@ def sync(device):
         torch.cuda.synchronize(device)
 
 
+MIB = 1024 ** 2
+VRAM_KEYS = (
+    "vram_peak_allocated_mib",
+    "vram_incremental_mib",
+    "vram_peak_reserved_mib",
+)
+
+
+def tensor_bytes(tensor):
+    return tensor.numel() * tensor.element_size()
+
+
+def measure_forward(model, ref, img, device, resident_bytes):
+    """Measure the model forward only, excluding the external warp and metrics.
+
+    The incremental baseline is the loaded model before warmup + both inputs.
+    Persistent inference caches created by warmup therefore count as extra VRAM.
+    """
+    use_cuda = torch.device(device).type == "cuda"
+    sync(device)
+    if use_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+    start = time.perf_counter()
+    flow = model(ref, img)
+    sync(device)
+    latency_ms = (time.perf_counter() - start) * 1000
+
+    memory = dict.fromkeys(VRAM_KEYS, None)
+    if use_cuda:
+        peak = torch.cuda.max_memory_allocated(device)
+        baseline = resident_bytes + tensor_bytes(ref) + tensor_bytes(img)
+        memory = {
+            "vram_peak_allocated_mib": peak / MIB,
+            "vram_incremental_mib": max(0, peak - baseline) / MIB,
+            "vram_peak_reserved_mib": torch.cuda.max_memory_reserved(device) / MIB,
+        }
+    return flow, latency_ms, memory
+
+
 def check_flow(flow, ref):
     expected = (ref.shape[0], 2, *ref.shape[-2:])
     if not isinstance(flow, torch.Tensor) or tuple(flow.shape) != expected:
@@ -273,6 +323,8 @@ def summarize(samples, methods):
             v = [x[key] for x in vals if x[key] is not None]
             stats[key + "_mean"] = float(np.mean(v)) if v else None
             stats[key + "_std"] = float(np.std(v)) if v else None
+            if key in VRAM_KEYS:
+                stats[key + "_max"] = float(max(v)) if v else None
         summary[method] = stats
     return summary
 
@@ -307,6 +359,11 @@ def main():
     parser.add_argument("--save_visuals", action="store_true")
     parser.add_argument("--output_dir", default="./outputs/flow_compare")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument(
+        "--corr_chunk_size",
+        type=int,
+        default=512,
+    )
     args = parser.parse_args()
     if (args.crop_size < 0 or args.border < 0 or args.crops_per_pair < 1 or
         args.frame_gap < 1 or args.raft_updates < 1 or args.warmup < 0 or
@@ -334,15 +391,36 @@ def main():
     config = dict(args=vars(args) | {"custom_models": str(args.custom_models) if args.custom_models else None},
                   versions=versions, models={}, device_name=(torch.cuda.get_device_name(args.device)
                   if torch.device(args.device).type == "cuda" else "CPU"))
+    config["memory_measurement"] = {
+        "unit": "MiB (2**20 bytes)",
+        "peak_allocated": "PyTorch CUDA allocated peak during model forward after warmup",
+        "incremental": "Peak allocated minus loaded-model/process baseline and both input tensors",
+        "peak_reserved": "PyTorch CUDA caching allocator reserved peak; not live tensor usage",
+        "excludes": "External warping, metric computation, visualization, cold-start maximum",
+        "summary": "Mean, population standard deviation and maximum over measured forwards",
+    }
     dump(out / "config.json", config)
 
     with torch.inference_mode():
         for name in ["no_flow", *methods]:
             model = None
             print(f"=== {name} ({len(samples)} samples) ===", flush=True)
+            resident_bytes = None
             if name != "no_flow":
                 model, details = load_model(name, args, custom)
-                config["models"][name] = dict(details=details, parameters=sum(p.numel() for p in model.parameters()))
+                sync(args.device)
+                if torch.device(args.device).type == "cuda":
+                    resident_bytes = torch.cuda.memory_allocated(args.device)
+
+                config["models"][name] = dict(
+                    details=details,
+                    parameters=sum(p.numel() for p in model.parameters()),
+                    parameter_mib=sum(tensor_bytes(p) for p in model.parameters()) / MIB,
+                    buffer_mib=sum(tensor_bytes(b) for b in model.buffers()) / MIB,
+                    resident_allocated_mib=(
+                        resident_bytes / MIB if resident_bytes is not None else None
+                    ),
+                )
                 dump(out / "config.json", config)
             warmed_shapes = set()
             for row in samples:
@@ -351,44 +429,62 @@ def main():
                 if model is None:
                     flow = ref.new_zeros((1, 2, *ref.shape[-2:]))
                     latency = None
+                    memory = dict.fromkeys(VRAM_KEYS, None)
                 else:
                     if shape not in warmed_shapes:
                         for _ in range(args.warmup):
                             model(ref, img)
                         sync(args.device)
                         warmed_shapes.add(shape)
-                    sync(args.device)
-                    start = time.perf_counter()
-                    flow = model(ref, img)
-                    sync(args.device)
-                    latency = (time.perf_counter() - start) * 1000
+                    flow, latency, memory = measure_forward(
+                        model, ref, img, args.device, resident_bytes
+                    )
                 check_flow(flow, ref)
                 warped, valid = warp(img, flow)
                 vals = measure(ref, warped, valid, args.border)
                 vals["latency_ms"] = latency
+                vals.update(memory)
                 vals["flow_magnitude"] = float(flow.norm(dim=1).mean())
                 row["metrics"][name] = vals
                 if args.save_visuals or (args.ref and args.img):
                     save_visuals(out / row["pair"], name, ref, img, flow, warped, valid)
+                # Do not keep an earlier pair's tensors alive during the next forward.
+                del flow, warped, valid, ref, img
             dump(out / "metrics_per_pair.json", samples)
-            del model, flow, warped, valid, ref, img
+            del model
             gc.collect()
             if torch.device(args.device).type == "cuda":
                 torch.cuda.empty_cache()
 
     summary = summarize(samples, ["no_flow", *methods])
+    # Include model sizes in both summary formats, not only config.json.
+    for name, stats in summary.items():
+        info = config["models"].get(name, {})
+        stats["parameters"] = info.get("parameters", 0)
+        stats["parameter_mib"] = info.get("parameter_mib", 0.0)
+        stats["buffer_mib"] = info.get("buffer_mib", 0.0)
+        stats["resident_allocated_mib"] = info.get("resident_allocated_mib")
     dump(out / "metrics_summary.json", summary)
     with (out / "metrics_summary.csv").open("w", newline="", encoding="utf-8") as file:
         fields = ["model", *next(iter(summary.values())).keys()]
         writer = csv.DictWriter(file, fieldnames=fields)
         writer.writeheader()
         writer.writerows({"model": name, **vals} for name, vals in summary.items())
-    print(f"\n{'MODEL':18} {'PSNR':>9} {'PSNR_INT':>10} {'MAE':>9} {'VALID %':>9} {'ms':>10}")
+
+    def fmt(value):
+        return "—" if value is None else f"{value:.2f}"
+
+    print(f"\n{'MODEL':18} {'PSNR':>9} {'PSNR_INT':>10} {'MAE':>9} {'VALID %':>9} "
+          f"{'ms':>10} {'PARAMS M':>10} {'WEIGHTS MiB':>12} {'PEAK MiB':>10} {'EXTRA MiB':>10}")
+
     for name, v in sorted(summary.items(), key=lambda x: x[1]["psnr_interior_mean"], reverse=True):
         ms = v["latency_ms_mean"]
         print(f"{name:18} {v['psnr_mean']:9.3f} {v['psnr_interior_mean']:10.3f} "
               f"{v['mae_mean']:9.5f} {100*v['valid_fraction_mean']:9.2f} "
-              f"{ms if ms is not None else float('nan'):10.3f}")
+              f"{ms if ms is not None else float('nan'):10.3f} "
+              f"{v['parameters']/1e6:10.3f} {v['parameter_mib']:12.2f} "
+              f"{fmt(v['vram_peak_allocated_mib_max']):>10} "
+              f"{fmt(v['vram_incremental_mib_max']):>10}")
     print(f"Results: {out}")
 
 

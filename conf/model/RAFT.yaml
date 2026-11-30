@@ -1,0 +1,27 @@
+# ## RAFT large
+# size: large
+# downsample_factor: 8
+# num_flow_updates: 12
+# custom_path: null
+# force_fp32: true
+
+# ## RAFT small original
+# size: small
+# downsample_factor: 8
+# num_flow_updates: 12
+# custom_path: null
+# force_fp32: true
+
+## RAFT small 1/4 (QRAFT)
+size: small
+downsample_factor: 4
+num_flow_updates: 12
+custom_path: null
+force_fp32: true
+
+# ## RAFT small 1/2
+# size: small
+# downsample_factor: 2
+# num_flow_updates: 12
+# custom_path: null
+# force_fp32: true

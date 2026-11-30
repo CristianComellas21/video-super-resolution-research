@@ -24,6 +24,7 @@ dependencies = [
     "timm>=1.0.31",
     "ptflops>=0.7.5",
     "mmengine>=0.7,<1",
+    "ptlflow>=0.5.0",
 ]
 
 [dependency-groups]

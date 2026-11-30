@@ -1,6 +1,12 @@
+from __future__ import annotations
+
+import math
+
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
+from torchvision.models.optical_flow._utils import grid_sample
+
 
 class ResBlock(nn.Module):
     def __init__(self, channels: int, act_slope: float = 0.1, res_scale: float = 1.0):
@@ -318,3 +324,158 @@ class SimpleUNet(nn.Module):
             x = x + self.res_proj(inp)
 
         return x
+    
+
+
+
+class OnDemandCorrBlock(nn.Module):
+    def __init__(
+        self,
+        num_levels: int = 4,
+        radius: int = 3,
+        chunk_size: int = 512,
+    ):
+        super().__init__()
+
+        if num_levels < 1 or radius < 0 or chunk_size < 1:
+            raise ValueError("Invalid correlation configuration.")
+
+        self.num_levels = num_levels
+        self.radius = radius
+        self.chunk_size = chunk_size
+
+        self.out_channels = num_levels * (2 * radius + 1) ** 2
+
+        self._fmap1: torch.Tensor | None = None
+        self._pyramid: list[torch.Tensor] = []
+
+    def clear(self) -> None:
+        self._fmap1 = None
+        self._pyramid = []
+
+    def build_pyramid(
+        self,
+        fmap1: torch.Tensor,
+        fmap2: torch.Tensor,
+    ) -> None:
+
+        self.clear()
+
+        if fmap1.ndim != 4 or fmap1.shape != fmap2.shape:
+            raise ValueError("Expected matching BCHW feature maps.")
+
+        if min(fmap1.shape[-2:]) < 2 ** self.num_levels:
+            raise ValueError("Feature resolution too small.")
+
+        self._fmap1 = fmap1
+        self._pyramid = [fmap2]
+
+        for _ in range(self.num_levels - 1):
+            self._pyramid.append(
+                F.avg_pool2d(
+                    self._pyramid[-1],
+                    kernel_size=2,
+                    stride=2,
+                )
+            )
+
+    def index_pyramid(
+        self,
+        centroids_coords: torch.Tensor,
+    ) -> torch.Tensor:
+
+        fmap1 = self._fmap1
+
+        if fmap1 is None:
+            raise RuntimeError("Call build_pyramid first.")
+
+        b, c, h, w = fmap1.shape
+
+        if centroids_coords.shape != (b, 2, h, w):
+            raise ValueError("Unexpected centroid shape.")
+
+        # Preserve torchvision's correlation channel ordering.
+        d = torch.arange(
+            -self.radius,
+            self.radius + 1,
+            device=centroids_coords.device,
+            dtype=centroids_coords.dtype,
+        )
+
+        delta = torch.stack(
+            torch.meshgrid(d, d, indexing="ij"),
+            dim=-1,
+        ).reshape(1, 1, -1, 2)
+
+        k = delta.shape[2]
+        n = h * w
+
+        # [B, N, 2]
+        coords = centroids_coords.flatten(2).transpose(1, 2)
+
+        # [B, C, N]
+        queries = fmap1.flatten(2)
+
+        norm = math.sqrt(c)
+
+        batch_outputs = []
+        batch_step = min(b, self.chunk_size)
+
+        for bs in range(0, b, batch_step):
+            be = min(bs + batch_step, b)
+
+            step = max(1, self.chunk_size // (be - bs))
+
+            query_outputs = []
+
+            for start in range(0, n, step):
+                end = min(start + step, n)
+
+                # [B_chunk, C, Q]
+                query = queries[bs:be, :, start:end]
+
+                # [B_chunk, Q, 2]
+                xy = coords[bs:be, start:end]
+
+                level_outputs = []
+
+                for level, target in enumerate(self._pyramid):
+
+                    # [B_chunk, Q, K, 2]
+                    grid = (
+                        xy[:, :, None, :] / (2 ** level)
+                        + delta
+                    )
+
+                    # [B_chunk, C, Q, K]
+                    sampled = grid_sample(
+                        target[bs:be],
+                        grid,
+                        align_corners=True,
+                        mode="bilinear",
+                    )
+
+                    # [B_chunk, Q, K]
+                    corr = torch.einsum(
+                        "bcq,bcqk->bqk",
+                        query,
+                        sampled,
+                    ) / norm
+
+                    level_outputs.append(corr)
+                    del sampled
+
+                query_outputs.append(
+                    torch.cat(level_outputs, dim=-1)
+                )
+
+            batch_outputs.append(
+                torch.cat(query_outputs, dim=1)
+            )
+
+        return (
+            torch.cat(batch_outputs, dim=0)
+            .transpose(1, 2)
+            .reshape(b, self.num_levels * k, h, w)
+            .contiguous()
+        )
