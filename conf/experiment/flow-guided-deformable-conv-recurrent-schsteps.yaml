@@ -12,6 +12,7 @@ model:
 
   feat_ch: 128
   num_feat_blocks: 5
+  num_stages: 4
 
   fusions: 
   - _target_: modules.fusion.FlowGuidedDeformableConcatFusion
