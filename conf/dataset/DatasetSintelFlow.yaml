@@ -1,0 +1,37 @@
+_target_: datasets.DatasetSintelFlow.Dataset
+
+dataname: Sintel
+dataroot: ${path.flow_data_dir}/Sintel/training_x4
+
+rendering_passes:
+  - clean
+  - final
+
+# Dataset split
+num_val_sequences: 5
+split_seed: 42
+
+# Spatial configuration
+spatial_crop_size: 64
+max_samples: null
+
+train:
+  split: train
+  spatial_crop_mode: random
+  use_hflip: true
+  use_vflip: true
+  use_rot: true
+
+val:
+  split: val
+  spatial_crop_mode: center
+  use_hflip: false
+  use_vflip: false
+  use_rot: false
+
+test:
+  split: val
+  spatial_crop_size: null
+  use_hflip: false
+  use_vflip: false
+  use_rot: false

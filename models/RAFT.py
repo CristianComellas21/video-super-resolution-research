@@ -181,46 +181,74 @@ class Model(nn.Module):
 
         return a_pad, b_pad, pad_h, pad_w
 
-    def forward(self, img1: torch.Tensor, img2: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        img1: torch.Tensor,
+        img2: torch.Tensor,
+        return_all: bool = False,
+    ) -> torch.Tensor | list[torch.Tensor]:
+
         if img1.shape != img2.shape:
-            raise ValueError(f"img1 e img2 deben tener mismo shape, got {tuple(img1.shape)} vs {tuple(img2.shape)}")
+            raise ValueError("Input shapes must match.")
 
         orig_h, orig_w = img1.shape[-2:]
-        work_h, work_w = orig_h, orig_w
-        # Ensure minimum resolution required by the correlation pyramid.
+
         work_h = max(orig_h, self.min_height)
         work_w = max(orig_w, self.min_width)
 
-        resized = (work_h != orig_h) or (work_w != orig_w)
-        if resized:
-            img1 = F.interpolate(img1, size=(work_h, work_w), mode="bilinear", align_corners=False)
-            img2 = F.interpolate(img2, size=(work_h, work_w), mode="bilinear", align_corners=False)
+        resized = (work_h, work_w) != (orig_h, orig_w)
 
-        scale_x = work_w / float(orig_w)
-        scale_y = work_h / float(orig_h)
+        if resized:
+            img1 = F.interpolate(
+                img1, size=(work_h, work_w),
+                mode="bilinear", align_corners=False,
+            )
+
+            img2 = F.interpolate(
+                img2, size=(work_h, work_w),
+                mode="bilinear", align_corners=False,
+            )
 
         if self.force_fp32:
-            # RAFT de torchvision puede ser inestable en bf16/fp16 dentro de autocast.
-            device_type = "cuda" if img1.is_cuda else "cpu"
-            with torch.autocast(device_type=device_type, enabled=False):
-                flow = self._forward_impl(img1.float(), img2.float())
+            with torch.autocast(
+                device_type=img1.device.type,
+                enabled=False,
+            ):
+                predictions = self._forward_impl(
+                    img1.float(), img2.float()
+                )
         else:
-            flow = self._forward_impl(img1, img2)
+            predictions = self._forward_impl(img1, img2)
+
+        if not return_all:
+            predictions = predictions[-1:]
 
         if resized:
-            flow = F.interpolate(flow, size=(orig_h, orig_w), mode="bilinear", align_corners=False)
-            flow[:, 0, :, :] = flow[:, 0, :, :] / scale_x
-            flow[:, 1, :, :] = flow[:, 1, :, :] / scale_y
+            scales = predictions[0].new_tensor([
+                work_w / orig_w,
+                work_h / orig_h,
+            ]).view(1, 2, 1, 1)
 
-        if not torch.isfinite(flow).all():
-            raise RuntimeError("RAFT produjo NaN/Inf en el flujo. Revisa input range, precision y checkpoint.")
-        return flow
+            predictions = [
+                F.interpolate(
+                    flow,
+                    size=(orig_h, orig_w),
+                    mode="bilinear",
+                    align_corners=False,
+                ) / scales
+                for flow in predictions
+            ]
+
+        if not all(torch.isfinite(p).all() for p in predictions):
+            raise RuntimeError("RAFT produced NaN/Inf.")
+
+        return predictions if return_all else predictions[-1]
 
     def _forward_impl(
         self,
         img1: torch.Tensor,
         img2: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> list[torch.Tensor]:
 
         h, w = img1.shape[-2:]
 
@@ -239,7 +267,7 @@ class Model(nn.Module):
                 num_flow_updates=self.num_flow_updates,
             )
 
-            return flow_list[-1][:, :, :h, :w]
+            return [flow[:, :, :h, :w] for flow in flow_list]
 
         finally:
             if self.corr_backend == "on_demand":

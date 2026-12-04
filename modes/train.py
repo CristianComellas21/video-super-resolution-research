@@ -161,13 +161,17 @@ def train(cfg):
 
     # Checkpoint callbacks
     checkpoints_path = dir_to_save / Path("checkpoints")
+    checkpoint_cfg = cfg.get("checkpoint_callback", {})
+
     checkpoint_callback = ModelCheckpoint(
         dirpath=checkpoints_path,
-        save_top_k=5,
-        monitor="val/psnr",
-        save_last=True,
-        mode="max",
-        filename="{step:08d}-{val_psnr:.4f}",
+        save_top_k=checkpoint_cfg.get("save_top_k", 5),
+        monitor=checkpoint_cfg.get("monitor", "val/psnr"),
+        save_last=checkpoint_cfg.get("save_last", True),
+        mode=checkpoint_cfg.get("mode", "max"),
+        filename=checkpoint_cfg.get(
+            "filename", "{step:08d}-{val_psnr:.4f}"
+        ),
     )
     on_exception_filename = "on_exception"
     on_exception_checkpoint_callback = OnExceptionCheckpoint(dirpath=checkpoints_path, filename=on_exception_filename)

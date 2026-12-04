@@ -1,0 +1,33 @@
+# @package _global_
+defaults:
+  - override /scheduler: CosineAnnealingLRSteps
+  - override /dataloader: BasicDataloader
+  - override /model: RAFT
+  - override /dataset: DatasetSintelFlow
+  - override /litmodule: LitOpticalFlow
+  - override /trainer: MixedPrecisionTrainer
+  - override /optimizer: AdamW
+  - override /criterion: RAFTSequenceLoss
+
+
+trainer:
+  max_steps: 20000
+  precision: "32-true"
+  gradient_clip_val: 1.0
+  gradient_clip_algorithm: norm
+  val_check_interval: 1000
+  check_val_every_n_epoch: null
+
+optimizer:
+  lr: 2e-5
+  weight_decay: 1e-4
+
+scheduler:
+  eta_min: 1e-6
+
+checkpoint_callback:
+  monitor: val_epe
+  mode: min
+  save_top_k: 5
+  save_last: true
+  filename: "{step:08d}-{val_epe:.4f}"
