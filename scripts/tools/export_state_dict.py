@@ -74,6 +74,7 @@ def export_checkpoint(
     output_dir: Path,
     modules: list[str] | None = None,
     root_module: str = "model",
+    name: str = "model",
 ) -> None:
     checkpoint_path = Path(checkpoint_path)
     output_dir = Path(output_dir)
@@ -95,7 +96,7 @@ def export_checkpoint(
 
     save_state_dict(
         state_dict,
-        output_dir / "model.pth",
+        output_dir / f"{name}.pth",
     )
 
     for module_path in modules or []:
@@ -134,6 +135,13 @@ if __name__ == "__main__":
         type=Path,
         help="Directory where portable weights are written.",
     )
+    
+    parser.add_argument(
+        "--name",
+        type=str,
+        default="model",
+        help="Name of the exported model.",
+    )
 
     parser.add_argument(
         "--modules",
@@ -161,5 +169,6 @@ if __name__ == "__main__":
         checkpoint_path=args.checkpoint_path,
         output_dir=args.output_dir,
         modules=args.modules,
+        name=args.name,
         root_module=args.root_module,
     )
