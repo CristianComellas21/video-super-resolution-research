@@ -70,18 +70,6 @@ def _prepare_resume_checkpoint(check_path: Path, reset_model_checkpoint_state: b
     return tmp_path
 
 
-def _extract_epoch_from_checkpoint(path: Path, on_exception_filename: str) -> int:
-    stem = path.stem
-    if stem == on_exception_filename:
-        return 0
-
-    if "epoch=" in stem:
-        token = stem.split("epoch=")[1].split("-")[0]
-    else:
-        token = stem.split("-")[0]
-
-    return int(token)
-
 def train(cfg):
     log.info("Training...")
     
