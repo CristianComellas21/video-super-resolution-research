@@ -201,7 +201,17 @@ def test(cfg):
     # Some checkpoints contain nn.Module objects in hyper_parameters.
     lightning_model._log_hyperparams = False
 
-    lightning_model.eval()
+    model = lightning_model.model
+
+    if hasattr(model, "flownet"):
+        flownet = model.flownet
+
+        if hasattr(flownet, "set_corr_backend"):
+            flownet.set_corr_backend(
+                backend="on_demand",
+                chunk_size=2048,
+            )
+            
 
     
     # Test the model

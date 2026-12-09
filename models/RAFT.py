@@ -68,8 +68,6 @@ class Model(nn.Module):
         if corr_chunk_size < 1:
             raise ValueError("corr_chunk_size must be >= 1.")
 
-        self.corr_backend = corr_backend
-        self.corr_chunk_size = corr_chunk_size
 
         # Select pretrained weights and architecture.
         if self.size == "small":
@@ -99,17 +97,11 @@ class Model(nn.Module):
             self._load_custom_checkpoint(Path(custom_path))
             
         # Optionally replace the original correlation backend.
-        if self.corr_backend == "on_demand":
-            original_corr = self.model.corr_block
-
-            self.model.corr_block = OnDemandCorrBlock(
-                num_levels=original_corr.num_levels,
-                radius=original_corr.radius,
-                chunk_size=self.corr_chunk_size,
-            )
-
-            if self.model.corr_block.out_channels != original_corr.out_channels:
-                raise RuntimeError("Correlation channel count changed.")
+        # Configure correlation backend.
+        self.set_corr_backend(
+            backend=corr_backend,
+            chunk_size=corr_chunk_size,
+        )
 
         # Official preprocessing.
         self.preprocess = default_weights.transforms()
@@ -158,6 +150,60 @@ class Model(nn.Module):
                 "Error cargando custom_path en RAFT. "
                 f"Missing keys: {missing[:10]} | Unexpected keys: {unexpected[:10]}"
             )
+
+
+    def set_corr_backend(
+        self,
+        backend: Literal["all_pairs", "on_demand"],
+        chunk_size: int | None = None,
+    ) -> None:
+        """Switch correlation backend without modifying learned weights."""
+
+        from torchvision.models.optical_flow.raft import CorrBlock
+
+        if backend not in ("all_pairs", "on_demand"):
+            raise ValueError(f"Invalid corr_backend: {backend}")
+
+        if chunk_size is None:
+            chunk_size = getattr(self, "corr_chunk_size", 512)
+
+        if chunk_size < 1:
+            raise ValueError("corr_chunk_size must be >= 1.")
+
+        current_corr = self.model.corr_block
+
+        # Preserve correlation configuration.
+        num_levels = current_corr.num_levels
+        radius = current_corr.radius
+        out_channels = current_corr.out_channels
+
+        # Instantiate the requested correlation implementation.
+        if backend == "all_pairs":
+            new_corr = CorrBlock(
+                num_levels=num_levels,
+                radius=radius,
+            )
+        else:
+            new_corr = OnDemandCorrBlock(
+                num_levels=num_levels,
+                radius=radius,
+                chunk_size=chunk_size,
+            )
+
+        if new_corr.out_channels != out_channels:
+            raise RuntimeError("Correlation channel count changed.")
+
+        # Preserve device and training mode.
+        device = next(self.model.parameters()).device
+        new_corr = new_corr.to(device)
+        new_corr.train(self.model.training)
+
+        # Replace the correlation module.
+        self.model.corr_block = new_corr
+
+        # Update runtime configuration.
+        self.corr_backend = backend
+        self.corr_chunk_size = chunk_size
 
     def _pad_to_multiple(
         self,
@@ -270,5 +316,5 @@ class Model(nn.Module):
             return [flow[:, :, :h, :w] for flow in flow_list]
 
         finally:
-            if self.corr_backend == "on_demand":
+            if isinstance(self.model.corr_block, OnDemandCorrBlock):
                 self.model.corr_block.clear()
