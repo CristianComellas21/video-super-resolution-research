@@ -28,5 +28,5 @@ num_flow_updates: 2
 custom_path: null
 force_fp32: true
 
-corr_backend: all_pairs
+corr_backend: all_pairs # all_pairs o on_demand
 corr_chunk_size: 2048
