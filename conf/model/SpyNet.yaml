@@ -1,0 +1,4 @@
+_target_: models.SpyNet.Model
+
+custom_path: checkpoints/flow/spynet/spynet_sintel_final-3d2a1287.pth
+force_fp32: true
