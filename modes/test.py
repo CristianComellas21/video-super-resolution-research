@@ -196,11 +196,15 @@ def test(cfg):
         else:
             log.error("No checkpoint found!")
             lightning_model = hy_utils.instantiate(cfg.litmodule, **params_to_override)
-            
+    
+    
     # Do not serialize checkpoint hyperparameters into TensorBoard hparams.yaml.
     # Some checkpoints contain nn.Module objects in hyper_parameters.
     lightning_model._log_hyperparams = False
 
+    lightning_model.eval()
+    
+    
     model = lightning_model.model
 
     if hasattr(model, "flownet"):
@@ -212,6 +216,22 @@ def test(cfg):
                 chunk_size=2048,
             )
             
+            
+    # Optionally override optical flow weights.
+    flownet_weights = cfg.get("flownet_weights", None)
+
+    if flownet_weights is not None:
+        log.info(f"Overriding flownet weights: {flownet_weights}")
+
+        model.load_flownet_weights(
+            flownet_weights
+        )
+
+        # Prevent Lightning from restoring the original weights.
+        checkpoint = None
+
+        # Keep experimental results separate from the training directory.
+        training_path = Path(dir_to_save)
 
     
     # Test the model

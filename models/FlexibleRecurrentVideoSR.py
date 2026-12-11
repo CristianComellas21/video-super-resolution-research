@@ -97,6 +97,15 @@ class Model(nn.Module):
             fill_mode=FillMode(fill_mode),
         )
         
+    def load_flownet_weights(self, path: str) -> None:
+        from basicsr.archs.spynet_arch import SpyNet
+
+        pretrained = SpyNet(load_path=path)
+
+        self.flownet.load_state_dict(
+            pretrained.state_dict(),
+            strict=True,
+        )
 
     @staticmethod
     def _normalize_fusions(
@@ -265,8 +274,8 @@ class Model(nn.Module):
         """
         cur = feats[:, t]
 
-        # # TODO: remove this
-        # return cur
+        # TODO: remove this
+        return cur
 
         if self.reconstruction_fusion is None:
             return cur
