@@ -46,6 +46,8 @@ checkpoints/*
 !checkpoints/flow/
 !checkpoints/flow/spynet/
 !checkpoints/flow/spynet/spynet_sintel_final-3d2a1287.pth
+!checkpoints/flow/spynet/sintel_lr_20k/
+!checkpoints/flow/spynet/sintel_lr_20k/model.pth
 
 # -------------------------
 # TensorBoard
