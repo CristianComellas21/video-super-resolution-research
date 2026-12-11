@@ -1,7 +1,7 @@
 _target_: datasets.DatasetVideoRecurrent.Dataset
 
 dataname: REDS
-seq_len: 3
+seq_len: 15
 stride: 1
 scale: 4
 meta_info_file: null
