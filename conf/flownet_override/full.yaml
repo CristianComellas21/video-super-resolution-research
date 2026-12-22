@@ -1,0 +1,15 @@
+_target_: modules.flow.flexible_spynet.FlexibleSpyNet
+
+start_level: 0
+end_level: 5
+
+active_levels: null
+
+pyramid_mode: original
+alignment_mode: original
+
+input_downsample: 1
+
+downsample_mode: avg_pool
+input_downsample_mode: area
+upsample_mode: bilinear

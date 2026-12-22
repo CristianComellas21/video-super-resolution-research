@@ -1,0 +1,10 @@
+defaults:
+  - full
+  - _self_
+
+input_downsample: 4
+
+start_level: 3
+end_level: 5
+
+alignment_mode: adaptive

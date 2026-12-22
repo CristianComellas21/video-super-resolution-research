@@ -1,0 +1,10 @@
+defaults:
+  - full
+  - _self_
+
+active_levels: [0, 4, 5]
+
+input_downsample: 4
+
+pyramid_mode: compact
+alignment_mode: adaptive

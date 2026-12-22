@@ -232,7 +232,124 @@ def test(cfg):
 
         # Keep experimental results separate from the training directory.
         training_path = Path(dir_to_save)
+        
+    
+    # -------------------------
+    # Optional flownet replacement
+    # -------------------------
 
+    flownet_override = cfg.get(
+        "flownet_override",
+        None,
+    )
+
+    if flownet_override is not None:
+
+        if not hasattr(model, "flownet"):
+
+            raise AttributeError(
+                "The loaded model does not expose a flownet."
+            )
+
+        original_flownet = model.flownet
+
+        log.info(
+            "Replacing optical flow estimator..."
+        )
+
+        original_params = sum(
+            p.numel()
+            for p in original_flownet.parameters()
+        )
+
+        # Instantiate the new optical flow estimator
+        new_flownet = hy_utils.instantiate(
+            flownet_override
+        )
+
+        # Transfer the actual weights from the loaded
+        # VSR checkpoint.
+
+        if not hasattr(
+            new_flownet,
+            "load_original_state_dict",
+        ):
+
+            raise TypeError(
+                "The replacement flownet must implement "
+                "load_original_state_dict()."
+            )
+
+        new_flownet.load_original_state_dict(
+            original_flownet.state_dict()
+        )
+
+        # Preserve device and dtype.
+
+        parameter = next(
+            original_flownet.parameters(),
+            None,
+        )
+
+        if parameter is not None:
+
+            new_flownet.to(
+                device=parameter.device,
+                dtype=parameter.dtype,
+            )
+
+        # Preserve the model's flownet freezing policy.
+
+        if getattr(model, "freeze_flownet", False):
+
+            new_flownet.requires_grad_(False)
+
+        # The current operation is evaluation.
+
+        new_flownet.eval()
+
+        # Replace the optical flow estimator.
+
+        model.flownet = new_flownet
+
+        new_params = sum(
+            p.numel()
+            for p in new_flownet.parameters()
+        )
+
+        log.info(
+            "Original flownet parameters: "
+            f"{original_params:,}"
+        )
+
+        log.info(
+            "Replacement flownet parameters: "
+            f"{new_params:,}"
+        )
+
+        log.info(
+            "Flownet parameter reduction: "
+            f"{100 * (1 - new_params / original_params):.2f}%"
+            if original_params > 0
+            else "Original flownet has no parameters."
+        )
+
+        log.info(
+            f"Replacement flownet: {new_flownet}"
+        )
+
+        # Do not let Lightning restore the original
+        # flownet from the checkpoint again.
+
+        checkpoint = None
+
+        # Save experimental results independently.
+
+        training_path = Path(dir_to_save)
+
+    # Optionally isolate test outputs from the training directory.
+    if cfg.get("test_isolated_output", False):
+        training_path = Path(dir_to_save)
     
     # Test the model
     metrics = trainer.test(model=lightning_model, dataloaders=test_dataloader, ckpt_path=checkpoint, weights_only=False)
