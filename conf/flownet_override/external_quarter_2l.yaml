@@ -1,0 +1,11 @@
+defaults:
+  - full
+  - _self_
+
+start_level: 4
+end_level: 5
+
+input_downsample: 4
+
+pyramid_mode: original
+alignment_mode: adaptive
