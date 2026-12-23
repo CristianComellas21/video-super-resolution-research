@@ -10,7 +10,7 @@ from models.FlexibleRecurrentVideoSR import (
     OutputMode,
 )
 from models.FlexibleRecurrentVideoSR import Model as BaseModel
-from modules.upsampler import UpsamplerBest as Upsampler
+from modules.upsampler_demosaicking import DemosaickingUpsampler as Upsampler
 from utils.bayer import packed_bayer_to_pseudo_rgb
 
 
